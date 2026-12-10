@@ -338,10 +338,12 @@ fn primary_fonts() -> FontDefinitions {
     fonts
 }
 
-pub fn paint_background(ctx: &egui::Context, rect: Rect) {
+pub fn paint_background(ctx: &egui::Context, rect: Rect, liquid_glass: bool) {
     let palette = p();
     let painter = ctx.layer_painter(egui::LayerId::background());
-    painter.rect_filled(rect, 0.0, palette.bg);
+    if !liquid_glass {
+        painter.rect_filled(rect, 0.0, palette.bg);
+    }
     let current = background();
     if let Some(state) = current.as_deref() {
         let texture = ctx.load_texture_cached(
@@ -354,11 +356,14 @@ pub fn paint_background(ctx: &egui::Context, rect: Rect) {
             texture.id(),
             rect,
             cover_uv(rect, state.image.size),
-            Color32::WHITE,
+            Color32::from_white_alpha(if liquid_glass { 208 } else { 255 }),
         );
         if state.dim > 0.0 {
             painter.rect_filled(rect, 0.0, Color32::from_black_alpha(dim_alpha(state.dim)));
         }
+        return;
+    }
+    if liquid_glass {
         return;
     }
     // 光晕改成缓存纹理：鼠标每动 egui 都会整窗重绘，每帧现场拼 soft-ball Mesh
@@ -1070,7 +1075,7 @@ mod tests {
         let content = ctx.content_rect();
         assert!(content.is_positive(), "the test viewport has no content");
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            paint_background(ui.ctx(), content);
+            paint_background(ui.ctx(), content, false);
             frost(ui.ctx(), panel, GLASS_RADIUS, frost_layer());
         });
         output.textures_delta.clear();

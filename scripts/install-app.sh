@@ -29,7 +29,11 @@ else
   fi
 fi
 
-osascript -e 'quit app "ClipSyncRust"' 2>/dev/null || true
+cargo build --locked --manifest-path "$ROOT/crates/clipsync-gpui/Cargo.toml" --target-dir "$ROOT/target/gpui-card"
+
+if pgrep -f "$EXE" >/dev/null; then
+  osascript -e 'quit app id "zhiqiu.app.clipsync.rust"' 2>/dev/null || true
+fi
 for _ in 1 2 3 4 5; do
   pgrep -f "$EXE" >/dev/null || break
   sleep 0.3
@@ -37,27 +41,48 @@ done
 pkill -f "$EXE" 2>/dev/null || true
 sleep 0.3
 
-# 绝不就地覆写运行中的 Mach-O：先落 .new，再同目录 rename，否则启动撞 CODESIGNING 击杀。
-cp "$BIN" "$EXE.new"
-mv -f "$EXE.new" "$EXE"
-chmod +x "$EXE"
+STAGE="$(mktemp -d "$(dirname "$APP")/.clipsync-rust-install.XXXXXX")"
+trap 'rm -rf "$STAGE"' EXIT
+STAGED_APP="$STAGE/ClipSyncRust.app"
+ditto "$APP" "$STAGED_APP"
+STAGED_EXE="$STAGED_APP/Contents/MacOS/ClipSyncRust"
+
+cp "$BIN" "$STAGED_EXE"
+chmod +x "$STAGED_EXE"
+GPUI_EXE="$STAGED_APP/Contents/MacOS/clipsync-gpui-card"
+install -m 755 "$ROOT/target/gpui-card/debug/clipsync-gpui-card" "$GPUI_EXE"
+if [[ -n "$IDENTITY" ]]; then
+  codesign --force --sign "$IDENTITY" --options runtime "$GPUI_EXE"
+else
+  codesign --force --sign - --options runtime "$GPUI_EXE"
+fi
 
 # Dock 读的是 bundle 里的 icns，光换二进制就还是那张通用贴纸。
-cp "$ROOT/crates/clipsync-desktop/packaging/app.icns" "$APP/Contents/Resources/app.icns"
-/usr/libexec/PlistBuddy -c "Set :CFBundleIconFile app.icns" "$APP/Contents/Info.plist" 2>/dev/null ||
-  /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string app.icns" "$APP/Contents/Info.plist"
+cp "$ROOT/crates/clipsync-desktop/packaging/app.icns" "$STAGED_APP/Contents/Resources/app.icns"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIconFile app.icns" "$STAGED_APP/Contents/Info.plist" 2>/dev/null ||
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string app.icns" "$STAGED_APP/Contents/Info.plist"
 VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VER" "$APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VER" "$APP/Contents/Info.plist"
-touch "$APP"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VER" "$STAGED_APP/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VER" "$STAGED_APP/Contents/Info.plist"
+plutil -replace NSLocalNetworkUsageDescription -string "ClipSyncRust 在局域网内发现设备并同步剪贴板和文件" "$STAGED_APP/Contents/Info.plist"
+touch "$STAGED_APP"
 
 if [[ -n "$IDENTITY" ]]; then
   echo "签名证书：$IDENTITY"
-  codesign --force --sign "$IDENTITY" --options runtime "$APP"
+  codesign --force --sign "$IDENTITY" --options runtime "$STAGED_APP"
 else
   echo "没有可用签名证书，使用 adhoc；屏幕录制/麦克风授权可能需要重新确认。" >&2
-  codesign --force --sign - --options runtime "$APP"
+  codesign --force --sign - --options runtime "$STAGED_APP"
 fi
-codesign --verify --strict "$APP"
-open "$APP"
+codesign --verify --deep --strict "$STAGED_APP"
+mv "$APP" "$STAGE/previous.app"
+if ! mv "$STAGED_APP" "$APP"; then
+  mv "$STAGE/previous.app" "$APP"
+  exit 1
+fi
+if [[ "${CLIPSYNC_OPEN_GPUI:-0}" == "1" ]]; then
+  open "$APP" --args --gpui-card
+else
+  open "$APP"
+fi
 echo "installed -> $EXE"

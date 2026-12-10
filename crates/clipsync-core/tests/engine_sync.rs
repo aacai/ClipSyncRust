@@ -1,13 +1,15 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use async_channel::{unbounded, Receiver, Sender};
+use async_channel::{Receiver, Sender, unbounded};
 
 use clipsync_core::engine::{self, Config, Event, FileUpload, LinkFactory, Status};
 use clipsync_core::files::MAX_FILE_BYTES;
+use clipsync_core::lan::{LanConfig, LanIdentity, LanRuntime};
 use clipsync_core::link::{LinkEvent, MqttLink};
 use clipsync_core::protocol::{
-    clip_topic, presence_topic, room_filter, room_hash, sync_topic, PROTOCOL_VERSION,
+    PROTOCOL_VERSION, clip_topic, presence_topic, room_filter, room_hash, sync_topic,
 };
 use clipsync_core::room::RoomCrypto;
 use clipsync_core::{ClipEnvelope, ClipPayload, FilePayload, PresenceEnvelope, PresencePayload};
@@ -357,6 +359,135 @@ async fn own_clip_echo_is_dropped() {
         Event::Clip(clip) => assert_eq!(clip.text, "real"),
         other => panic!("expected the peer clip, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn the_same_clip_uses_both_routes_and_lan_only_skips_mqtt() {
+    let broker = Arc::new(Broker::default());
+    let lan = LanConfig {
+        port: 0,
+        ..LanConfig::default()
+    };
+    let mut tx = engine::spawn_with_lan(
+        FakeLinks {
+            broker: broker.clone(),
+        },
+        Some(lan.clone()),
+    );
+    let room = format!("{ROOM}-{}", clipsync_core::protocol::random_mid());
+    let hash = room_hash(&room);
+    let (clips_tx, clips) = unbounded();
+    let (peers, _peer_rx) = unbounded();
+    let receiver = LanRuntime::start(
+        lan,
+        LanIdentity {
+            id: "lan-peer".into(),
+            name: "Peer".into(),
+            os: "test".into(),
+        },
+        hash.clone(),
+        clips_tx,
+        peers,
+    )
+    .await
+    .unwrap();
+    let mut room_config = config();
+    room_config.room_id = room.clone();
+    tx.join(room_config);
+    let crypto = RoomCrypto::open(&room, "").unwrap();
+    let presence = presence_topic(&hash, "lan-peer");
+    let mut info = receiver.info();
+    info.addrs = vec!["127.0.0.1".into()];
+    let plain = serde_json::to_vec(&PresencePayload {
+        dev: "lan-peer".into(),
+        name: "Peer".into(),
+        os: "test".into(),
+        online: true,
+        ts: clipsync_core::protocol::now_millis(),
+        answer: false,
+        lan: Some(info),
+    })
+    .unwrap();
+    let ct = crypto.encrypt(&plain, presence.as_bytes()).unwrap();
+    let payload = serde_json::to_string(&PresenceEnvelope {
+        v: PROTOCOL_VERSION,
+        ct,
+    })
+    .unwrap();
+    let ready = async {
+        while let Some(event) = tx.events.recv().await {
+            if matches!(event, Event::Status(Status::Online { .. })) {
+                return;
+            }
+        }
+        panic!("engine stopped");
+    };
+    tokio::time::timeout(Duration::from_secs(5), ready)
+        .await
+        .unwrap();
+    broker.inject(LinkEvent::Message {
+        topic: presence,
+        payload,
+    });
+    let discovered = async {
+        while let Some(event) = tx.events.recv().await {
+            if matches!(event, Event::LanPeers(peers) if !peers.is_empty()) {
+                return;
+            }
+        }
+        panic!("engine stopped");
+    };
+    tokio::time::timeout(Duration::from_secs(5), discovered)
+        .await
+        .unwrap();
+
+    tx.publish_text("both");
+    let (topic, wire) = tokio::time::timeout(Duration::from_secs(5), clips.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(topic, clip_topic(&hash));
+    tx.update_lan(false, true, Vec::new(), 0);
+    tx.publish_text("lan only");
+    let (lan_topic, lan_wire) = tokio::time::timeout(Duration::from_secs(5), clips.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lan_topic, topic);
+    let envelope: ClipEnvelope = serde_json::from_str(&lan_wire).unwrap();
+    let plain = crypto.decrypt(&envelope.ct, topic.as_bytes()).unwrap();
+    let clip: ClipPayload = serde_json::from_slice(&plain).unwrap();
+    assert_eq!(clip.text, "lan only");
+    let published: Vec<_> = broker
+        .published()
+        .into_iter()
+        .filter(|(name, _)| name == &topic)
+        .collect();
+    assert_eq!(published, vec![(topic, wire)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replayed_clip_is_delivered_once() {
+    let mut h = Harness::start().await;
+    h.online().await;
+    let (topic, payload) = h.clip("peer", "Peer", "received", &crypto());
+    let event = LinkEvent::Message { topic, payload };
+    h.broker.inject(event.clone());
+    h.broker.inject(event);
+    assert!(matches!(h.next().await, Event::Clip(clip) if clip.text == "received"));
+    let duplicate = async {
+        while let Some(event) = h.engine.events.recv().await {
+            if matches!(event, Event::Clip(_)) {
+                return;
+            }
+        }
+        panic!("engine stopped");
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), duplicate)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test(start_paused = true)]

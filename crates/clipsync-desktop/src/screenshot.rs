@@ -1,10 +1,10 @@
 //! The global screenshot hotkey and the screen grab it triggers.
 
 use std::io::Cursor;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use ab_glyph::{point, Font, FontRef, PxScale, ScaleFont};
+use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 use eframe::egui::{Key, Modifiers, Pos2, Rect, Vec2};
 use global_hotkey::hotkey::HotKey;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -28,7 +28,7 @@ pub struct Shot {
 /// were on it, front to back, already in the overlay's own coordinates.
 pub fn freeze() -> Result<overlay::Freeze, String> {
     let monitor = primary_monitor()?;
-    let image = monitor.capture_image().map_err(|error| error.to_string())?;
+    let image = capture_image(&monitor)?;
     let width = monitor.width().map_err(|error| error.to_string())? as f32;
     let height = monitor.height().map_err(|error| error.to_string())? as f32;
     let position = Pos2::new(
@@ -55,6 +55,27 @@ pub fn freeze() -> Result<overlay::Freeze, String> {
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn cs_snap_windows(out: *mut f64, max: i32) -> i32;
+}
+
+fn capture_image(monitor: &xcap::Monitor) -> Result<image::RgbaImage, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut bytes = std::ptr::null_mut();
+        let mut length = 0;
+        match unsafe { cs_capture_main_display(&mut bytes, &mut length) } {
+            0 => {
+                let png = unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), length) };
+                let decoded = image::load_from_memory_with_format(png, image::ImageFormat::Png);
+                unsafe { cs_capture_free(bytes) };
+                return decoded
+                    .map(|image| image.into_rgba8())
+                    .map_err(|error| error.to_string());
+            }
+            1 => {}
+            _ => return Err("ScreenCaptureKit 未能获取主显示器画面".to_string()),
+        }
+    }
+    monitor.capture_image().map_err(|error| error.to_string())
 }
 
 const MAX_SNAP_WINDOWS: usize = 256;
@@ -337,46 +358,21 @@ fn blend(canvas: &mut image::RgbaImage, x: u32, y: u32, color: [u8; 4], coverage
 }
 
 #[cfg(target_os = "macos")]
-static SCREEN_CAPTURE_OK: AtomicBool = AtomicBool::new(false);
-
-#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn cs_screen_capture_ok() -> i32;
+    fn cs_screen_capture_available() -> i32;
+    fn cs_capture_main_display(output: *mut *mut std::ffi::c_void, length: *mut usize) -> i32;
+    fn cs_capture_free(bytes: *mut std::ffi::c_void);
 }
 
-/// Without the grant macOS hands back wallpaper instead of an error, which users would
-/// report as a broken screenshot rather than a missing permission.
-#[cfg(target_os = "macos")]
-pub fn permission_missing() -> bool {
-    !screen_capture_granted()
-}
-
-/// Preflight alone never prompts and never registers the app in System Settings → Screen
-/// Recording. Mirror Compose: when missing, call `CGRequestScreenCaptureAccess` so the
-/// system sheet appears and ClipSyncRust shows up in the list. A freshly granted grant
-/// still needs a process restart before capture works.
 #[cfg(target_os = "macos")]
 pub fn request_access() -> bool {
-    if screen_capture_granted() {
-        return true;
+    unsafe {
+        CGPreflightScreenCaptureAccess()
+            || cs_screen_capture_ok() != 0
+            || cs_screen_capture_available() != 0
+            || CGRequestScreenCaptureAccess()
     }
-    let ok = unsafe { CGRequestScreenCaptureAccess() } || unsafe { cs_screen_capture_ok() != 0 };
-    if ok {
-        SCREEN_CAPTURE_OK.store(true, Ordering::Relaxed);
-    }
-    ok
-}
-
-#[cfg(target_os = "macos")]
-fn screen_capture_granted() -> bool {
-    if SCREEN_CAPTURE_OK.load(Ordering::Relaxed) {
-        return true;
-    }
-    let ok = unsafe { CGPreflightScreenCaptureAccess() } || unsafe { cs_screen_capture_ok() != 0 };
-    if ok {
-        SCREEN_CAPTURE_OK.store(true, Ordering::Relaxed);
-    }
-    ok
 }
 
 #[cfg(target_os = "macos")]
@@ -394,11 +390,6 @@ pub fn open_permission_settings() {}
 unsafe extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGRequestScreenCaptureAccess() -> bool;
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn permission_missing() -> bool {
-    false
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -612,7 +603,7 @@ impl Hotkeys {
 
 #[cfg(test)]
 mod tests {
-    use super::{local_window_rect, parse, spec, token, DEFAULT_HOTKEY};
+    use super::{DEFAULT_HOTKEY, local_window_rect, parse, spec, token};
     use eframe::egui::{Key, Modifiers, Pos2, Rect, Vec2};
 
     /// Needs a live desktop; run with `cargo test -p clipsync-desktop live_freeze -- --ignored`.

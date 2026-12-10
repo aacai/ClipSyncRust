@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "clipsync-core"
-version = "0.0.15"
+version = "0.0.16"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "clipsync-desktop"
-version = "0.0.15"
+version = "0.0.16"
 dependencies = [
  "ab_glyph",
  "arboard",
@@ -1074,6 +1074,7 @@ dependencies = [
  "objc2-quartz-core 0.3.2",
  "openh264",
  "qrcode",
+ "raw-window-handle",
  "regex",
  "rfd",
  "serde",

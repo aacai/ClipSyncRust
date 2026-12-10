@@ -9,7 +9,7 @@ use clipsync_core::files::{
     validate_outgoing_file, RejectReason, MAX_FILE_BYTES,
 };
 use clipsync_core::lan::{
-    blob_name_for_sha, local_addrs, push_blob, read_local_blob, LanPeer, BLOB_SEGMENT,
+    blob_name_for_sha, blob_name_from_link, local_addrs, push_blob, read_local_blob, LanPeer, BLOB_SEGMENT,
     LAN_LINK_TTL_MS, LAN_PORT,
 };
 use clipsync_core::protocol::{now_millis, random_mid, ROOT};
@@ -213,7 +213,10 @@ pub fn perform_upload(
     }
     let sha = sha256_hex(&request.bytes);
     let key = live_key(&context.clip_topic, &safe, &request.mime, size, &sha);
-    let (link, expires_at, warning) = match context.live.take(&key) {
+    let reusable = context.live.take(&key).filter(|(link, _)| {
+        (link.starts_with("http://") && blob_name_from_link(link).is_some()) == context.lan_only
+    });
+    let (link, expires_at, warning) = match reusable {
         Some((link, expires_at)) => (link, expires_at, None),
         None => {
             let encrypted = encrypt_file_with_sha(
@@ -290,11 +293,10 @@ pub fn perform_upload(
                     Err(error) => {
                         if let Some(link) = lan_link {
                             let expires_at = now_millis() + LAN_LINK_TTL_MS;
-                            context.live.put(&key, &link, expires_at);
                             (
                                 link,
                                 expires_at,
-                                Some(format!("公网上传失败，已通过局域网发送：{error}")),
+                                Some(format!("公网上传失败，将通过局域网发送：{error}")),
                             )
                         } else {
                             return Err(error);

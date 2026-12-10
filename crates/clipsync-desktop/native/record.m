@@ -4,6 +4,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 
 /// C API shared by the Compose dylib and the Rust static link.
@@ -55,11 +56,50 @@ static BOOL wait_sem_timeout(dispatch_semaphore_t sem, double seconds) {
     return YES;
 }
 
-/// 工作线程等不到回调也得有个交代，别让调用方永远卡在那里假装在录。
+int cs_capture_main_display(void **output, size_t *length) {
+    if (@available(macOS 15.2, *)) {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block NSData *png = nil;
+        [SCScreenshotManager captureImageInRect:CGDisplayBounds(CGMainDisplayID())
+                              completionHandler:^(CGImageRef image, NSError *error) {
+            if (image != NULL && error == nil) {
+                NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithCGImage:image];
+                png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            }
+            dispatch_semaphore_signal(sem);
+        }];
+        if (!wait_sem_timeout(sem, 10.0) || png.length == 0) return -1;
+        void *bytes = malloc(png.length);
+        if (bytes == NULL) return -1;
+        memcpy(bytes, png.bytes, png.length);
+        *output = bytes;
+        *length = png.length;
+        return 0;
+    }
+    return 1;
+}
+
+void cs_capture_free(void *bytes) {
+    free(bytes);
+}
+
 static BOOL wait_or_fail(dispatch_semaphore_t sem, NSString *what) {
     if (wait_sem_timeout(sem, 20.0)) return YES;
     set_error([NSString stringWithFormat:@"%@超时", what]);
     return NO;
+}
+
+int cs_screen_capture_available(void) {
+    if (@available(macOS 12.3, *)) {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block BOOL available = NO;
+        [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent *content, NSError *error) {
+            available = error == nil && content != nil;
+            dispatch_semaphore_signal(sem);
+        }];
+        return wait_sem_timeout(sem, 2.0) && available;
+    }
+    return 0;
 }
 
 @class CsRecorder;
@@ -188,8 +228,13 @@ int cs_record_start(double x, double y, double w, double h, int mic, int system_
         }];
         if (!wait_or_fail(sem, @"获取可录内容")) return -1;
         if (content == nil) {
-            set_error(contentError.localizedDescription
-                          ?: @"缺少屏幕录制权限：系统设置 → 隐私与安全性 → 屏幕与系统音频录制");
+            if ([contentError.domain isEqualToString:SCStreamErrorDomain] &&
+                contentError.code == SCStreamErrorUserDeclined) {
+                CGRequestScreenCaptureAccess();
+                set_error(@"系统拒绝了本次录屏。请在「屏幕与系统音频录制」中授权当前运行的应用，再退出重开。");
+                return -2;
+            }
+            set_error(contentError.localizedDescription ?: @"无法获取可录内容");
             return -1;
         }
 

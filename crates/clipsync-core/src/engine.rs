@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -22,6 +22,7 @@ pub const KIND_TEXT: &str = "text";
 // 密钥不一致的名单是陌生人也能往我们频道灌帧喂出来的，给它一个上限
 const MAX_UNKNOWN_KEY: usize = 8;
 const MISMATCH_ID_CHARS: usize = 8;
+const RECENT_CLIPS: usize = 512;
 const LAN_UDP_TTL: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone)]
@@ -107,6 +108,7 @@ pub enum Event {
     Peers(Vec<Peer>),
     KeyMismatch(Vec<String>),
     FileTooLarge(String),
+    SendFailed(String),
     LanPeers(Vec<LanPeer>),
     LanSelf(crate::lan::LanInfo),
     LanUnavailable(String),
@@ -117,7 +119,10 @@ pub enum Command {
     Join(Config),
     Leave,
     PublishText(String),
-    PublishFile { file: FileUpload, announce: bool },
+    PublishFile {
+        file: FileUpload,
+        announce: bool,
+    },
     Rename(String),
     RetryNow,
     UpdateLan {
@@ -209,6 +214,7 @@ struct Engine<F: LinkFactory> {
     lan_config: Option<LanConfig>,
     lan_share: bool,
     lan_only: bool,
+    recent_clips: VecDeque<(String, String, String)>,
     lan: Option<LanRuntime>,
     lan_rx: Option<async_channel::Receiver<(String, String)>>,
     lan_peer_rx: Option<async_channel::Receiver<LanBeacon>>,
@@ -237,6 +243,7 @@ impl<F: LinkFactory> Engine<F> {
             lan_config,
             lan_share: false,
             lan_only: false,
+            recent_clips: VecDeque::new(),
             lan: None,
             lan_rx: None,
             lan_peer_rx: None,
@@ -260,24 +267,9 @@ impl<F: LinkFactory> Engine<F> {
             let lan_peer_rx = self.lan_peer_rx.clone();
             let received = async move {
                 tokio::select! {
-                    event = async {
-                        match inbound {
-                            Some(receiver) => receiver.recv().await.ok(),
-                            None => std::future::pending::<Option<LinkEvent>>().await,
-                        }
-                    } => event.map(EngineInput::Link),
-                    message = async {
-                        match lan_rx {
-                            Some(receiver) => receiver.recv().await.ok(),
-                            None => std::future::pending::<Option<(String, String)>>().await,
-                        }
-                    } => message.map(|(topic, payload)| EngineInput::Clip(topic, payload)),
-                    peer = async {
-                        match lan_peer_rx {
-                            Some(receiver) => receiver.recv().await.ok(),
-                            None => std::future::pending::<Option<LanBeacon>>().await,
-                        }
-                    } => peer.map(EngineInput::LanPeer),
+                    event = receive_open(inbound) => EngineInput::Link(event),
+                    (topic, payload) = receive_open(lan_rx) => EngineInput::Clip(topic, payload),
+                    beacon = receive_open(lan_peer_rx) => EngineInput::LanPeer(beacon),
                 }
             };
             let online = self.is_online();
@@ -290,14 +282,12 @@ impl<F: LinkFactory> Engine<F> {
                     self.on_command(command, &mut heartbeat, &mut recovery).await;
                 }
                 event = received => {
-                    if let Some(event) = event {
-                        match event {
-                            EngineInput::Link(event) => {
-                                self.on_link_event(event, &mut heartbeat, &mut recovery).await
-                            }
-                            EngineInput::Clip(topic, payload) => self.on_message(&topic, &payload).await,
-                            EngineInput::LanPeer(beacon) => self.on_lan_peer(beacon),
+                    match event {
+                        EngineInput::Link(event) => {
+                            self.on_link_event(event, &mut heartbeat, &mut recovery).await
                         }
+                        EngineInput::Clip(topic, payload) => self.on_message(&topic, &payload).await,
+                        EngineInput::LanPeer(beacon) => self.on_lan_peer(beacon),
                     }
                 }
                 _ = wait_until(heartbeat_at), if self.link.is_some() || self.lan.is_some() => {
@@ -331,6 +321,7 @@ impl<F: LinkFactory> Engine<F> {
                     self.publish_presence(false).await;
                 }
                 self.desired = None;
+                self.recent_clips.clear();
                 self.close_link().await;
                 self.close_lan();
                 self.set_status(Status::Idle, recovery);
@@ -378,7 +369,6 @@ impl<F: LinkFactory> Engine<F> {
     ) {
         let roots = if share { roots } else { Vec::new() };
         let changed = share != self.lan_share
-            || only != self.lan_only
             || self
                 .lan_config
                 .as_ref()
@@ -440,6 +430,7 @@ impl<F: LinkFactory> Engine<F> {
         recovery: &mut Option<Instant>,
     ) {
         self.close_link().await;
+        self.recent_clips.clear();
         self.desired = Some(config);
         self.set_status(Status::Connecting, recovery);
         let config = self.desired.clone().unwrap();
@@ -452,6 +443,8 @@ impl<F: LinkFactory> Engine<F> {
             Ok(crypto) => crypto,
             Err(error) => {
                 self.desired = None;
+                self.crypto = None;
+                self.close_lan();
                 self.set_status(
                     Status::Offline {
                         reason: Some(error.to_string()),
@@ -552,6 +545,9 @@ impl<F: LinkFactory> Engine<F> {
         let Some(parsed) = parse_topic(topic) else {
             return;
         };
+        if parsed.room_hash != self.hash {
+            return;
+        }
         match parsed.channel {
             Channel::Clip => self.on_clip(topic, payload).await,
             Channel::Presence => self.on_presence(topic, &parsed, payload).await,
@@ -589,39 +585,51 @@ impl<F: LinkFactory> Engine<F> {
         let Some(crypto) = self.crypto.as_ref() else {
             return;
         };
-        if envelope.kind == KIND_FILE {
-            self.on_file_clip(&envelope, crypto, topic);
-            return;
-        }
-        if envelope.kind != KIND_TEXT {
-            return;
-        }
         let Ok(plain) = crypto.decrypt(&envelope.ct, topic.as_bytes()) else {
             return;
         };
-        let Ok(payload) = serde_json::from_str::<ClipPayload>(&String::from_utf8_lossy(&plain))
-        else {
-            return;
-        };
-        let _ = self.events.send(Event::Clip(Clip {
-            mid: envelope.mid,
-            text: payload.text,
-            sender_id: envelope.dev,
-            sender_name: envelope.name,
-            ts: envelope.ts,
-            mine: false,
-            file: None,
-        }));
+        match envelope.kind.as_str() {
+            KIND_TEXT => {
+                let Ok(payload) = serde_json::from_slice::<ClipPayload>(&plain) else {
+                    return;
+                };
+                if self.remember_clip(&envelope, "") {
+                    let _ = self.events.send(Event::Clip(Clip {
+                        mid: envelope.mid,
+                        text: payload.text,
+                        sender_id: envelope.dev,
+                        sender_name: envelope.name,
+                        ts: envelope.ts,
+                        mine: false,
+                        file: None,
+                    }));
+                }
+            }
+            KIND_FILE => {
+                let Ok(payload) = serde_json::from_slice::<FilePayload>(&plain) else {
+                    return;
+                };
+                if self.remember_clip(&envelope, &payload.link) {
+                    self.on_file_clip(&envelope, payload);
+                }
+            }
+            _ => {}
+        }
     }
 
-    fn on_file_clip(&self, envelope: &ClipEnvelope, crypto: &RoomCrypto, topic: &str) {
-        let Ok(plain) = crypto.decrypt(&envelope.ct, topic.as_bytes()) else {
-            return;
-        };
-        let Ok(payload) = serde_json::from_str::<FilePayload>(&String::from_utf8_lossy(&plain))
-        else {
-            return;
-        };
+    fn remember_clip(&mut self, envelope: &ClipEnvelope, link: &str) -> bool {
+        let key = (envelope.dev.clone(), envelope.mid.clone(), link.to_string());
+        if self.recent_clips.contains(&key) {
+            return false;
+        }
+        if self.recent_clips.len() == RECENT_CLIPS {
+            self.recent_clips.pop_front();
+        }
+        self.recent_clips.push_back(key);
+        true
+    }
+
+    fn on_file_clip(&self, envelope: &ClipEnvelope, payload: FilePayload) {
         if payload.size > MAX_FILE_BYTES {
             let _ = self
                 .events
@@ -794,19 +802,34 @@ impl<F: LinkFactory> Engine<F> {
         };
         // 先发历史：那条复制不能因为发不出去就当没发生过。
         let _ = self.events.send(Event::Clip(clip));
-        self.deliver(&topic, &wire).await;
+        self.deliver(&topic, &wire, self.lan_only).await;
     }
 
-    async fn deliver(&self, topic: &str, wire: &str) {
-        if let Some(runtime) = self.lan.clone() {
-            let peers: Vec<LanPeer> = self.lan_peers.values().cloned().collect();
-            runtime.publish(&peers, wire).await;
+    async fn deliver(&self, topic: &str, wire: &str, lan_only: bool) {
+        let peers: Vec<LanPeer> = self.lan_peers.values().cloned().collect();
+        let lan_send = async {
+            match &self.lan {
+                Some(runtime) => runtime.publish(&peers, wire).await,
+                None => 0,
+            }
+        };
+        let mqtt_send = async {
+            if lan_only {
+                return Ok(());
+            }
+            let handle = self.link.as_ref().ok_or("MQTT 未连接")?;
+            handle.publish(topic, wire).await
+        };
+        let (delivered, mqtt) = tokio::join!(lan_send, mqtt_send);
+        if lan_only && delivered == 0 {
+            let _ = self.events.send(Event::SendFailed(
+                "局域网发送失败：没有可达设备".to_string(),
+            ));
         }
-        if self.lan_only {
-            return;
-        }
-        if let Some(handle) = self.link.clone() {
-            let _ = handle.publish(topic, wire).await;
+        if let Err(reason) = mqtt {
+            let _ = self
+                .events
+                .send(Event::SendFailed(format!("MQTT 发送失败：{reason}")));
         }
     }
 
@@ -839,6 +862,9 @@ impl<F: LinkFactory> Engine<F> {
             ..Default::default()
         };
         let wire = serde_json::to_string(&envelope).unwrap();
+        let lan_only = self.lan_only
+            || (file.link.starts_with("http://")
+                && crate::lan::blob_name_from_link(&file.link).is_some());
         if announce {
             let _ = self.events.send(Event::Clip(Clip {
                 mid: file.mid,
@@ -857,7 +883,7 @@ impl<F: LinkFactory> Engine<F> {
                 }),
             }));
         }
-        self.deliver(&topic, &wire).await;
+        self.deliver(&topic, &wire, lan_only).await;
     }
 
     /// presence 整条进密文，AAD 用它落进的那条 topic：点名帧在 sync 频道，正常帧在各自的 presence 频道。
@@ -1093,6 +1119,15 @@ impl<F: LinkFactory> Engine<F> {
         self.lan_peers.clear();
         self.publish_lan_peers();
     }
+}
+
+async fn receive_open<T>(receiver: Option<async_channel::Receiver<T>>) -> T {
+    if let Some(receiver) = receiver {
+        if let Ok(event) = receiver.recv().await {
+            return event;
+        }
+    }
+    std::future::pending().await
 }
 
 async fn wait_until(deadline: Option<Instant>) {

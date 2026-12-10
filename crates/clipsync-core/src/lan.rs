@@ -412,9 +412,13 @@ impl LanRuntime {
         peers: Sender<LanBeacon>,
     ) -> Result<Self, String> {
         let address = SocketAddr::from(([0, 0, 0, 0], config.port));
-        let listener = bind_tcp(address)
-            .await
-            .map_err(|error| format!("局域网端口 {} 不可用：{error}", config.port))?;
+        let listener = match bind_tcp(address).await {
+            Err(error) if config.port == LAN_PORT && error.kind() == std::io::ErrorKind::AddrInUse => {
+                bind_tcp(SocketAddr::from(([0, 0, 0, 0], 0))).await
+            }
+            result => result,
+        }
+        .map_err(|error| format!("局域网端口 {} 不可用：{error}", config.port))?;
         let port = listener
             .local_addr()
             .map_err(|error| error.to_string())?
@@ -548,13 +552,11 @@ pub fn read_local_blob(dir: &Path, link: &str, sha256: &str) -> Option<Vec<u8>> 
     std::fs::read(dir.join(by_sha)).ok()
 }
 
-async fn bind_tcp(address: SocketAddr) -> Result<TcpListener, String> {
-    let socket = TcpSocket::new_v4().map_err(|error| error.to_string())?;
-    socket
-        .set_reuseaddr(true)
-        .map_err(|error| error.to_string())?;
-    socket.bind(address).map_err(|error| error.to_string())?;
-    socket.listen(1024).map_err(|error| error.to_string())
+async fn bind_tcp(address: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = TcpSocket::new_v4()?;
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    socket.listen(1024)
 }
 
 fn bind_udp(port: u16) -> Result<UdpSocket, String> {
@@ -562,6 +564,10 @@ fn bind_udp(port: u16) -> Result<UdpSocket, String> {
         .map_err(|error| error.to_string())?;
     socket
         .set_reuse_address(true)
+        .map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    socket
+        .set_reuse_port(true)
         .map_err(|error| error.to_string())?;
     socket
         .set_broadcast(true)
@@ -669,8 +675,12 @@ async fn handle(
     let blob_prefix = format!("/{ROOT}/{room_hash}/{BLOB_SEGMENT}/");
     let fs_prefix = format!("{LAN_FS_PATH}/");
     let response = if request.method == "POST" && path == clip_path {
-        let _ = clips.send((clip_topic(room_hash), String::from_utf8_lossy(&request.body).into_owned()));
-        Response::ok(b"ok")
+        let message = (clip_topic(room_hash), String::from_utf8_lossy(&request.body).into_owned());
+        if clips.send(message).await.is_ok() {
+            Response::ok(b"ok")
+        } else {
+            Response::status("503 Service Unavailable")
+        }
     } else if path == LAN_FS_PATH || path.starts_with(&fs_prefix) {
         if request.method != "GET" || !fs_token_ok(&query, fs_token) {
             Response::status("403 Forbidden")

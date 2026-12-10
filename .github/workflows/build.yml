@@ -96,6 +96,7 @@ jobs:
         run: |
           rustup target add "${{ matrix.target }}"
           cargo build --release --target "${{ matrix.target }}" -p clipsync-desktop
+          cargo build --locked --release --manifest-path crates/clipsync-gpui/Cargo.toml --target "${{ matrix.target }}" --target-dir target/gpui-card
 
       - name: Bundle .app
         env:
@@ -107,6 +108,7 @@ jobs:
           rm -rf "$APP"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp "target/$TARGET/release/$BIN" "$APP/Contents/MacOS/$APP_NAME"
+          cp "target/gpui-card/$TARGET/release/clipsync-gpui-card" "$APP/Contents/MacOS/clipsync-gpui-card"
           cp crates/clipsync-desktop/packaging/app.icns "$APP/Contents/Resources/app.icns"
           printf 'APPL????' > "$APP/Contents/PkgInfo"
           cat > "$APP/Contents/Info.plist" << PLIST
@@ -127,6 +129,7 @@ jobs:
             <key>LSMinimumSystemVersion</key><string>12.0</string>
             <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
             <key>NSHighResolutionCapable</key><true/>
+            <key>NSLocalNetworkUsageDescription</key><string>ClipSyncRust 在局域网内发现设备并同步剪贴板和文件</string>
             <key>NSMicrophoneUsageDescription</key><string>ClipSyncRust 录屏时把麦克风混进录像</string>
           </dict>
           </plist>

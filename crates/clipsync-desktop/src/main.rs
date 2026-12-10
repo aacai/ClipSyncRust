@@ -8,8 +8,15 @@ mod clipboard;
 mod dock;
 mod drag_out;
 mod gpu;
+#[cfg(target_os = "macos")]
+mod gpui_card;
+#[cfg(target_os = "macos")]
+mod gpui_protocol;
+mod icon_paths;
 mod icons;
 mod jobs;
+#[cfg(target_os = "macos")]
+mod liquid_glass;
 mod meminfo;
 mod overlay;
 mod paths;
@@ -28,6 +35,7 @@ mod translate;
 mod tray;
 mod update;
 mod win_caption;
+mod window_style;
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -43,6 +51,40 @@ use store::History;
 
 const SINGLE_INSTANCE_PORT: u16 = 48124;
 
+#[derive(Clone, Copy)]
+enum InstanceRequest {
+    Show,
+    #[cfg(target_os = "macos")]
+    GpuiCard,
+}
+
+impl InstanceRequest {
+    fn from_args() -> Self {
+        #[cfg(target_os = "macos")]
+        if std::env::args_os().any(|arg| arg == "--gpui-card") {
+            return Self::GpuiCard;
+        }
+        Self::Show
+    }
+
+    fn from_byte(byte: u8) -> Self {
+        #[cfg(target_os = "macos")]
+        if byte == 2 {
+            return Self::GpuiCard;
+        }
+        let _ = byte;
+        Self::Show
+    }
+
+    fn to_byte(self) -> u8 {
+        match self {
+            Self::Show => 1,
+            #[cfg(target_os = "macos")]
+            Self::GpuiCard => 2,
+        }
+    }
+}
+
 fn main() -> eframe::Result {
     gpu::disable_error_dialogs();
     if gpu::guard() {
@@ -57,7 +99,7 @@ fn main() -> eframe::Result {
     let listener = match TcpListener::bind(("127.0.0.1", SINGLE_INSTANCE_PORT)) {
         Ok(listener) => Some(listener),
         Err(error) => {
-            if error.kind() == std::io::ErrorKind::AddrInUse && notify_existing_instance() {
+            if error.kind() == std::io::ErrorKind::AddrInUse && notify_existing_instance(InstanceRequest::from_args()) {
                 startup::note("已有实例在运行，这次启动只负责唤醒它");
                 return Ok(());
             }
@@ -103,6 +145,8 @@ fn main() -> eframe::Result {
                 show_rx,
                 tray,
             );
+            #[cfg(target_os = "macos")]
+            let app = app.with_liquid_glass(ctx);
             startup::mark_running();
             Ok(Box::new(app))
         }),
@@ -127,19 +171,23 @@ fn configure_shell(ctx: &egui::Context, mode: ThemeMode) -> bool {
 }
 
 fn native_options() -> eframe::NativeOptions {
+    let viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size(window_style::WINDOW_SIZE)
+        .with_min_inner_size(window_style::WINDOW_MIN_SIZE)
+        .with_fullsize_content_view(true)
+        .with_titlebar_shown(false)
+        .with_title_shown(false)
+        .with_icon(icons::app_icon());
+    #[cfg(target_os = "macos")]
+    let viewport = viewport.with_transparent(liquid_glass::available());
+
     eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([920.0, 620.0])
-            .with_min_inner_size([680.0, 460.0])
-            .with_fullsize_content_view(true)
-            .with_titlebar_shown(false)
-            .with_title_shown(false)
-            .with_icon(icons::app_icon()),
+        viewport,
         ..Default::default()
     }
 }
 
-fn start_instance_server(listener: TcpListener, show_tx: mpsc::Sender<()>) {
+fn start_instance_server(listener: TcpListener, show_tx: mpsc::Sender<InstanceRequest>) {
     thread::Builder::new()
         .name("clipsync-instance".into())
         .spawn(move || {
@@ -147,15 +195,15 @@ fn start_instance_server(listener: TcpListener, show_tx: mpsc::Sender<()>) {
             while let Ok((mut stream, _)) = listener.accept() {
                 let mut buf = [0u8; 1];
                 let _ = stream.read(&mut buf);
-                let _ = show_tx.send(());
+                let _ = show_tx.send(InstanceRequest::from_byte(buf[0]));
             }
         })
         .ok();
 }
 
-fn notify_existing_instance() -> bool {
+fn notify_existing_instance(request: InstanceRequest) -> bool {
     match TcpStream::connect(("127.0.0.1", SINGLE_INSTANCE_PORT)) {
-        Ok(mut stream) => stream.write_all(&[1]).is_ok(),
+        Ok(mut stream) => stream.write_all(&[request.to_byte()]).is_ok(),
         Err(_) => false,
     }
 }

@@ -180,6 +180,9 @@ pub fn start(
                 c.as_ptr(),
             )
         };
+        if code == -2 {
+            crate::screenshot::open_permission_settings();
+        }
         if code == 0 {
             Ok(())
         } else {

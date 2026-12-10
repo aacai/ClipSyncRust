@@ -59,8 +59,8 @@ const THUMB_MAX_SIDE: u32 = 256;
 const THUMB_SCRAP: usize = 16;
 /// 视口上下各多准备这么高的行，快速滚动时不至于先看到空位。
 const THUMB_SCAN: f32 = 640.0;
-const PREVIEW_W: f32 = 220.0;
-const PREVIEW_H: f32 = 140.0;
+const PREVIEW_W: f32 = crate::window_style::IMAGE_PREVIEW_SIZE[0];
+const PREVIEW_H: f32 = crate::window_style::IMAGE_PREVIEW_SIZE[1];
 const ZOOM_MAX_SIDE: u32 = 2048;
 const BACKGROUND_ID: &str = "background";
 const BACKGROUND_REJECTED: &str = "那张图读不出来，换一张试试";
@@ -77,6 +77,12 @@ const LICENSE_TEXT: &str = include_str!("../assets/LICENSE-HarmonyOS-Sans.txt");
 
 pub struct ClipSyncApp {
     engine: EngineHandle,
+    #[cfg(target_os = "macos")]
+    gpui_card: Option<crate::gpui_card::GpuiCard>,
+    #[cfg(target_os = "macos")]
+    gpui_card_available: bool,
+    #[cfg(target_os = "macos")]
+    open_gpui_at_start: bool,
     history: History,
     settings: Settings,
     preferences: Preferences,
@@ -105,6 +111,8 @@ pub struct ClipSyncApp {
     theme_mode: ThemeMode,
     language: Language,
     background_sync: Option<(String, f32)>,
+    #[cfg(target_os = "macos")]
+    liquid_glass: Option<crate::liquid_glass::LiquidGlass>,
     focus_dialog: bool,
     focus_search: bool,
     toast: Option<Toast>,
@@ -159,7 +167,7 @@ pub struct ClipSyncApp {
     /// 录制条露脸之后再刷一次：万一隐藏窗口不在第一份排除名单里，这一下也把它摘掉。
     record_rechecked: bool,
     /// 第二实例连上本机回环端口时发来的「请显示窗口」。
-    show_rx: mpsc::Receiver<()>,
+    show_rx: mpsc::Receiver<crate::InstanceRequest>,
     /// macOS 应用菜单那条「关于」接好了没有；菜单是 winit 晚一步建的，没改到就下一帧再试。
     about_menu_hooked: bool,
     tray: Option<Tray>,
@@ -449,7 +457,7 @@ impl ClipSyncApp {
         settings: Settings,
         preferences: Preferences,
         hotkeys: Option<screenshot::Hotkeys>,
-        show_rx: mpsc::Receiver<()>,
+        show_rx: mpsc::Receiver<crate::InstanceRequest>,
         tray: Option<Tray>,
     ) -> Self {
         let (job_tx, job_rx) = mpsc::channel();
@@ -465,6 +473,12 @@ impl ClipSyncApp {
         let (preview_save_tx, preview_save_rx) = mpsc::channel();
         let mut app = Self {
             engine,
+            #[cfg(target_os = "macos")]
+            gpui_card: None,
+            #[cfg(target_os = "macos")]
+            gpui_card_available: crate::gpui_card::GpuiCard::executable().is_some(),
+            #[cfg(target_os = "macos")]
+            open_gpui_at_start: matches!(crate::InstanceRequest::from_args(), crate::InstanceRequest::GpuiCard),
             history,
             settings,
             preferences,
@@ -493,6 +507,8 @@ impl ClipSyncApp {
             theme_mode,
             language,
             background_sync: None,
+            #[cfg(target_os = "macos")]
+            liquid_glass: None,
             focus_dialog: false,
             focus_search: false,
             toast: None,
@@ -621,8 +637,12 @@ impl ClipSyncApp {
 
     fn drain_shell_signals(&mut self, ctx: &egui::Context) {
         let mut show = false;
-        while self.show_rx.try_recv().is_ok() {
-            show = true;
+        while let Ok(request) = self.show_rx.try_recv() {
+            match request {
+                crate::InstanceRequest::Show => show = true,
+                #[cfg(target_os = "macos")]
+                crate::InstanceRequest::GpuiCard => self.open_gpui_card(ctx),
+            }
         }
         if crate::dock::take_reopen() {
             show = true;
@@ -685,6 +705,7 @@ impl ClipSyncApp {
                 Event::LanUnavailable(message) => self.notify_error(message),
                 Event::KeyMismatch(names) => self.mismatch = names,
                 Event::Clip(clip) => self.on_clip(clip),
+                Event::SendFailed(reason) => self.notify_error(reason),
                 Event::FileTooLarge(name) => self.notify_error(format!(
                     "收到超过 {}MB 的文件，已忽略：{name}",
                     clipsync_core::files::max_mb()
@@ -898,6 +919,10 @@ impl ClipSyncApp {
         }
     }
 
+    fn can_sync_clip(&self) -> bool {
+        matches!(self.status, Status::Online { .. }) || (self.joined && !self.lan_peers.is_empty())
+    }
+
     fn poll_clipboard(&mut self) {
         if !self.watch_clipboard || self.last_poll.elapsed() < POLL_INTERVAL {
             return;
@@ -905,7 +930,7 @@ impl ClipSyncApp {
         self.last_poll = Instant::now();
         match self.clipboard.poll(self.watch_files, self.watch_images) {
             Some(Captured::Text(text)) => {
-                if matches!(self.status, Status::Online { .. }) {
+                if self.can_sync_clip() {
                     self.clipboard.note_published(&text);
                     self.engine.publish_text(&text);
                 } else {
@@ -919,7 +944,7 @@ impl ClipSyncApp {
     }
 
     fn capture_files(&mut self, files: Vec<ClipFile>) {
-        let online = matches!(self.status, Status::Online { .. });
+        let online = self.can_sync_clip();
         let mut uploads = Vec::new();
         for file in files {
             let name = sanitize_file_name(&file.name);
@@ -964,7 +989,7 @@ impl ClipSyncApp {
 
     fn capture_image(&mut self, image: crate::clipboard::ClipImage) {
         let name = sanitize_file_name(&image.name);
-        if matches!(self.status, Status::Online { .. }) && self.room_crypto.is_some() {
+        if self.can_sync_clip() && self.room_crypto.is_some() {
             self.start_uploads(vec![UploadRequest {
                 name,
                 mime: image.mime().to_string(),
@@ -1108,7 +1133,7 @@ impl ClipSyncApp {
         if self.joined {
             self.clipboard.note_published(text);
             self.engine.publish_text(text);
-            self.notify(format!("已同步 {length} 字"));
+            self.notify(format!("发送 {length} 字"));
         } else {
             self.record_local(text);
             self.notify(format!("未共享：已记录到本地（{length} 字）"));
@@ -1352,6 +1377,7 @@ impl ClipSyncApp {
             return;
         }
         if !screenshot::request_access() {
+            self.record_pick = false;
             screenshot::open_permission_settings();
             self.notify_error(
                 "缺少屏幕录制权限，已打开系统设置：勾上 ClipSyncRust 后要退出重开一次才生效",
@@ -1392,6 +1418,7 @@ impl ClipSyncApp {
                 ))));
             }
             Err(error) => {
+                self.record_pick = false;
                 if self.capture_hidden_window {
                     self.capture_hidden_window = false;
                     self.reveal_window(ctx);
@@ -1508,13 +1535,6 @@ impl ClipSyncApp {
             RecordPhase::Idle => {}
         }
         if self.shot.is_some() || self.capture_at.is_some() {
-            return;
-        }
-        if !screenshot::request_access() {
-            screenshot::open_permission_settings();
-            self.notify_error(
-                "缺少屏幕录制权限，已打开系统设置：勾上 ClipSyncRust 后要退出重开一次才生效",
-            );
             return;
         }
         if self.preferences.record_region() {
@@ -1671,7 +1691,7 @@ impl ClipSyncApp {
             .unwrap_or_else(|_| temp.clone());
         let _ = self.clipboard.write_files(std::slice::from_ref(&stored));
         self.record_preview = Some(preview::Preview::open(stored.clone(), name.clone()));
-        let syncable = matches!(self.status, Status::Online { .. }) && self.room_crypto.is_some();
+        let syncable = self.can_sync_clip() && self.room_crypto.is_some();
         if !syncable || size > MAX_FILE_BYTES {
             let clip_id = id.clone();
             let sha256 = clipsync_core::crypto::sha256_hex_file(&stored).unwrap_or_default();
@@ -2720,7 +2740,7 @@ impl ClipSyncApp {
     }
 
     fn resend_record(&mut self, id: &str) {
-        if !matches!(self.status, Status::Online { .. }) {
+        if !self.can_sync_clip() {
             self.notify_error("还没进房间：先进入房间再补传");
             return;
         }
@@ -2803,6 +2823,24 @@ impl ClipSyncApp {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn with_liquid_glass(mut self, ctx: &eframe::CreationContext<'_>) -> Self {
+        self.liquid_glass = crate::liquid_glass::LiquidGlass::install(ctx);
+        if self.liquid_glass.is_some() {
+            crate::startup::note("已启用 macOS 原生液态玻璃背景与工具栏");
+        }
+        self
+    }
+
+    fn liquid_glass_visible(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.liquid_glass.is_some()
+        }
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
     fn sync_background(&mut self) {
         theme::set_frost_amount(self.preferences.glass_frost());
         let key = self
@@ -2832,7 +2870,7 @@ impl ClipSyncApp {
         if paths.is_empty() {
             return;
         }
-        if !matches!(self.status, Status::Online { .. }) || self.room_crypto.is_none() {
+        if !self.can_sync_clip() || self.room_crypto.is_none() {
             self.notify_error("进房间后才能发送文件");
             return;
         }
@@ -2900,7 +2938,7 @@ impl ClipSyncApp {
         }
         self.clipboard.note_published(&text);
         self.engine.publish_text(&text);
-        self.notify(format!("已同步 {} 字", text.encode_utf16().count()));
+        self.notify(format!("发送 {} 字", text.encode_utf16().count()));
     }
 
     fn toggle_pin_record(&mut self, id: &str) {
@@ -3730,6 +3768,13 @@ impl ClipSyncApp {
         self.poll_translation();
         self.service_memory();
         self.expire_toast();
+        #[cfg(target_os = "macos")]
+        {
+            if std::mem::take(&mut self.open_gpui_at_start) {
+                self.open_gpui_card(ctx);
+            }
+            self.service_gpui_card(ctx);
+        }
         let update_busy = matches!(
             self.update,
             UpdateState::Checking | UpdateState::Downloading { .. }
@@ -3832,9 +3877,18 @@ impl ClipSyncApp {
         let ctx = ui.ctx().clone();
         self.shortcuts(&ctx);
         self.sync_background();
-        theme::paint_background(&ctx, ctx.content_rect());
+        let liquid_glass = self.liquid_glass_visible();
+        #[cfg(target_os = "macos")]
+        if let Some(glass) = &mut self.liquid_glass {
+            glass.update(theme::p().dark);
+        }
+        theme::paint_background(&ctx, ctx.content_rect(), liquid_glass);
         self.paint_window_chrome(ui);
         if self.screen == Screen::Settings {
+            #[cfg(target_os = "macos")]
+            if let Some(glass) = &self.liquid_glass {
+                glass.toolbar(None, ctx.content_rect());
+            }
             self.settings_screen(ui, &ctx);
             self.show_toast(&ctx);
             self.show_overlay(&ctx);
@@ -3875,7 +3929,7 @@ impl ClipSyncApp {
                                 new_entry_clicked = self.empty_state(ui);
                             } else {
                                 let now = now_millis();
-                                let online = matches!(self.status, Status::Online { .. });
+                                let online = self.can_sync_clip();
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 let area = ui.clip_rect();
                                 self.thumb_frame += 1;
@@ -3944,6 +3998,15 @@ impl ClipSyncApp {
 }
 
 impl eframe::App for ClipSyncApp {
+    #[cfg(target_os = "macos")]
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.liquid_glass_visible() {
+            [0.0; 4]
+        } else {
+            Color32::from_rgba_unmultiplied(12, 12, 12, 180).to_normalized_gamma_f32()
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.tick(ctx);
     }
@@ -3993,7 +4056,12 @@ impl ClipSyncApp {
             .fixed_pos(pos)
             .show(ctx, |ui| {
                 ui.set_width(width);
-                theme::glass_frame().show(ui, |ui| {
+                let header_frame = if self.liquid_glass_visible() {
+                    Frame::new().inner_margin(Margin::symmetric(15, 11))
+                } else {
+                    theme::glass_frame()
+                };
+                header_frame.show(ui, |ui| {
                     self.header_title(ui);
                     if matches!(self.status, Status::Online { .. }) {
                         ui.add_space(1.0);
@@ -4003,12 +4071,18 @@ impl ClipSyncApp {
                     self.header_toolbar(ui);
                 });
             });
-        theme::frost(
-            ctx,
-            response.response.rect,
-            theme::GLASS_RADIUS,
-            theme::frost_layer(),
-        );
+        #[cfg(target_os = "macos")]
+        if let Some(glass) = &self.liquid_glass {
+            glass.toolbar(Some(response.response.rect), screen);
+        }
+        if !self.liquid_glass_visible() {
+            theme::frost(
+                ctx,
+                response.response.rect,
+                theme::GLASS_RADIUS,
+                theme::frost_layer(),
+            );
+        }
         response.response.rect.bottom()
     }
 
@@ -4067,6 +4141,10 @@ impl ClipSyncApp {
                 if self.joined && icons::icon_button(ui, Icon::Logout, true, "离开房间").clicked()
                 {
                     self.open(Overlay::LeaveRoom);
+                }
+                #[cfg(target_os = "macos")]
+                if self.gpui_card_available && ui.small_button("GPUI 剪贴板").clicked() {
+                    self.open_gpui_card(ui.ctx());
                 }
                 if icons::icon_button(ui, Icon::Settings, true, "设置").clicked() {
                     self.open_settings();
@@ -4138,10 +4216,243 @@ impl ClipSyncApp {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn open_gpui_card(&mut self, ctx: &egui::Context) {
+        use crate::gpui_card::GpuiCard;
+
+        self.service_gpui_card(ctx);
+        if self.gpui_card.as_mut().is_some_and(GpuiCard::is_open) {
+            if let Some(card) = &mut self.gpui_card {
+                card.focus();
+            }
+            return;
+        }
+        let Some(executable) = GpuiCard::executable() else {
+            self.notify_error("找不到 GPUI 剪贴板组件");
+            return;
+        };
+        match GpuiCard::start(executable) {
+            Ok(card) => {
+                self.gpui_card = Some(card);
+                self.service_gpui_card(ctx);
+            }
+            Err(error) => self.notify_error(format!("无法打开 GPUI 剪贴板：{error}")),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn service_gpui_card(&mut self, ctx: &egui::Context) {
+        use crate::gpui_protocol::{CardRequest, CardState, SelectionAction};
+
+        let Some(mut card) = self.gpui_card.take() else {
+            return;
+        };
+        let disconnected = loop {
+            let request = match card.next_request() {
+                Ok(request) => request,
+                Err(mpsc::TryRecvError::Empty) => break false,
+                Err(mpsc::TryRecvError::Disconnected) => break true,
+            };
+            match request {
+                CardRequest::Search(search) => card.search = search,
+                CardRequest::Add(text) => {
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        self.publish_manual(text);
+                    }
+                }
+                CardRequest::Row { id, action } => self.apply_gpui_row_action(ctx, id, action),
+                CardRequest::Selection { ids, action } => {
+                    let picked = std::mem::replace(&mut self.picked, ids.into_iter().collect());
+                    match action {
+                        SelectionAction::Copy => self.copy_selection(),
+                        SelectionAction::Export => self.export_selection(),
+                        SelectionAction::Pin => self.pin_selection(),
+                    }
+                    self.picked = picked;
+                }
+                CardRequest::Tool(tool) => self.apply_gpui_tool(ctx, tool),
+                CardRequest::Files(paths) => self.ingest_paths(paths),
+                CardRequest::Delete(ids) => self.delete_records(ids),
+                CardRequest::Undo => self.undo(),
+                CardRequest::SendClipboard => self.send_clipboard(),
+            }
+        };
+        self.history.flush();
+        let running = card.is_open();
+        if disconnected {
+            return;
+        }
+        if !running {
+            self.gpui_card = Some(card);
+            return;
+        }
+        let search = &card.search;
+        let matches = self.history.search(&search.query, search.regex, search.case_sensitive);
+        let now = now_millis();
+        let online = self.can_sync_clip();
+        let rows = matches
+            .iter()
+            .take(search.limit.max(200))
+            .map(|&index| {
+                let record = &self.history.items[index];
+                let can_up = index.checked_sub(1).is_some_and(|before| {
+                    self.history.items[before].pinned == record.pinned
+                });
+                let can_down = self.history.items.get(index + 1).is_some_and(|next| {
+                    next.pinned == record.pinned
+                });
+                gpui_row(record, now, online, can_up, can_down)
+            })
+            .collect();
+        card.update(CardState {
+            focus: false,
+            rows,
+            total: matches.len(),
+            can_undo: self.history.undo_depth() > 0,
+            online,
+            joined: self.joined,
+            has_history: !self.history.items.is_empty(),
+            recording: self.record_phase == RecordPhase::Recording,
+            recording_busy: matches!(self.record_phase, RecordPhase::Preparing | RecordPhase::Stopping),
+            recording_label: match self.record_phase {
+                RecordPhase::Idle => None,
+                RecordPhase::Preparing => Some("正在准备录屏…".to_string()),
+                RecordPhase::Recording => self.record_started.map(|started| {
+                    format!("{} / {}", record_clock(started.elapsed().as_secs()), record_clock(RECORD_LIMIT_SEC))
+                }),
+                RecordPhase::Stopping => Some("正在保存…".to_string()),
+            },
+            appearance: Some(self.gpui_appearance(ctx)),
+            notice: self.toast.as_ref().map(|toast| toast.text.clone()),
+        });
+        self.gpui_card = Some(card);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn gpui_appearance(&self, ctx: &egui::Context) -> crate::gpui_protocol::CardAppearance {
+        let palette = theme::p();
+        let rgba = |color: Color32| u32::from_be_bytes(color.to_srgba_unmultiplied());
+        let window_size = ctx
+            .input(|input| input.viewport().inner_rect)
+            .filter(|rect| rect.is_positive() && rect.is_finite())
+            .map(|rect| [rect.width(), rect.height()])
+            .unwrap_or(crate::window_style::WINDOW_SIZE);
+        crate::gpui_protocol::CardAppearance {
+            dark: palette.dark,
+            window_size,
+            background_path: self.preferences.background_path().map(str::to_string),
+            background_dim: self.preferences.background_dim(),
+            canvas: rgba(palette.bg),
+            glass: rgba(palette.glass_fill),
+            glass_border: rgba(palette.glass_border),
+            row: rgba(palette.row_idle),
+            row_border: rgba(palette.row_border),
+            row_selected: rgba(palette.row_cursor),
+            text: rgba(palette.text),
+            muted: rgba(palette.muted),
+            accent: rgba(palette.accent),
+            record_accent: rgba(RECORD_RED),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn apply_gpui_row_action(&mut self, ctx: &egui::Context, id: String, action: crate::gpui_protocol::RowAction) {
+        use crate::gpui_protocol::RowAction;
+
+        if self.record(&id).is_none() {
+            return;
+        }
+        let event = match action {
+            RowAction::Activate if self.click_to_copy => AppEvent::Activate(id),
+            RowAction::Activate => AppEvent::Focus(id),
+            RowAction::Copy => AppEvent::Copy(id),
+            RowAction::Publish => AppEvent::Publish(id),
+            RowAction::Pin => AppEvent::Pin(id),
+            RowAction::Open => AppEvent::Open(id),
+            RowAction::Download => AppEvent::Download(id),
+            RowAction::Preview => {
+                if self.history.file(&id).is_some_and(|file| is_image(&file.mime) && live_path(&file).is_none()) {
+                    self.download_record(&id);
+                }
+                return;
+            }
+            RowAction::Edit => AppEvent::Menu(id, MenuAction::Edit),
+            RowAction::Note => AppEvent::Menu(id, MenuAction::Note),
+            RowAction::Transform => AppEvent::Menu(id, MenuAction::Transform),
+            RowAction::Translate => AppEvent::Menu(id, MenuAction::Translate),
+            RowAction::Duplicate => AppEvent::Menu(id, MenuAction::Duplicate),
+            RowAction::Save => {
+                let menu = if self.history.file(&id).is_some() { MenuAction::SaveFile } else { MenuAction::SaveText };
+                AppEvent::Menu(id, menu)
+            }
+            RowAction::Resend => AppEvent::Menu(id, MenuAction::Resend),
+            RowAction::Detail => AppEvent::Menu(id, MenuAction::Detail),
+            RowAction::QrCode => AppEvent::Menu(id, MenuAction::QrCode),
+            RowAction::MoveUp => AppEvent::Menu(id, MenuAction::MoveUp),
+            RowAction::MoveDown => AppEvent::Menu(id, MenuAction::MoveDown),
+            RowAction::MoveTop => AppEvent::Menu(id, MenuAction::MoveTop),
+            RowAction::MoveBottom => AppEvent::Menu(id, MenuAction::MoveBottom),
+            RowAction::MoveTo => AppEvent::Menu(id, MenuAction::MoveTo),
+            RowAction::Delete => AppEvent::Menu(id, MenuAction::Delete),
+            RowAction::ShowInMain => {
+                self.close_settings();
+                self.query.clear();
+                self.cursor = Some(id.clone());
+                self.nav_scroll = Some(id);
+                self.reveal_window(ctx);
+                return;
+            }
+        };
+        let needs_main = matches!(
+            &event,
+            AppEvent::Zoom(_) | AppEvent::Menu(_, MenuAction::Edit | MenuAction::Note | MenuAction::Transform |
+                MenuAction::Translate | MenuAction::Detail | MenuAction::QrCode | MenuAction::MoveTo)
+        );
+        if needs_main {
+            self.close_settings();
+            self.reveal_window(ctx);
+        }
+        self.apply_event(event);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn apply_gpui_tool(&mut self, ctx: &egui::Context, tool: crate::gpui_protocol::CardTool) {
+        use crate::gpui_protocol::CardTool;
+
+        match tool {
+            CardTool::MainWindow => self.reveal_window(ctx),
+            CardTool::Settings => {
+                self.open_settings();
+                self.reveal_window(ctx);
+            }
+            CardTool::Share => {
+                self.close_settings();
+                self.open(Overlay::Share);
+                self.reveal_window(ctx);
+            }
+            CardTool::Devices | CardTool::Safety | CardTool::SendFile | CardTool::ClearHistory | CardTool::LeaveRoom => {
+                self.close_settings();
+                let panel = match tool {
+                    CardTool::Devices => Overlay::Devices,
+                    CardTool::LeaveRoom => Overlay::LeaveRoom,
+                    CardTool::Safety => Overlay::Safety,
+                    CardTool::SendFile => Overlay::SendFile,
+                    CardTool::ClearHistory => Overlay::DeleteHistory,
+                    _ => unreachable!(),
+                };
+                self.open(panel);
+                self.reveal_window(ctx);
+            }
+            CardTool::Screenshot => self.start_capture(ctx),
+            CardTool::Record => self.toggle_recording(ctx),
+        }
+    }
+
     fn header_toolbar(&mut self, ui: &mut Ui) {
         self.search_field(ui);
         ui.add_space(6.0);
-        let online = matches!(self.status, Status::Online { .. });
+        let online = self.can_sync_clip();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if icons::icon_button(ui, Icon::Send, online, "发送剪贴板").clicked() {
@@ -4455,9 +4766,7 @@ impl ClipSyncApp {
                         .color(theme::p().muted),
                 );
                 ui.add_space(16.0);
-                if matches!(self.status, Status::Online { .. })
-                    && accent_button(ui, "新建一条").clicked()
-                {
+                if self.can_sync_clip() && accent_button(ui, "新建一条").clicked() {
                     clicked = true;
                 }
             } else {
@@ -6153,6 +6462,114 @@ impl ClipSyncApp {
     }
 }
 
+fn record_metadata(record: &Record, now: i64, cached: bool) -> String {
+    let file = record.file.as_ref();
+    let mut meta = relative_time(record.ts, now);
+    if !record.sender_name.is_empty() {
+        meta.push_str(" · 来自 ");
+        meta.push_str(&record.sender_name);
+    }
+    if let Some(file) = file {
+        meta.push_str(" · ");
+        meta.push_str(&human_size(file.size));
+        meta.push_str(if cached {
+            " · 已缓存"
+        } else {
+            " · 未下载"
+        });
+        let left = file.expires_at - now;
+        if left > 0 {
+            meta.push_str(&format!(" · {}后过期", human_left(left)));
+        }
+    }
+    if record.pinned {
+        meta.push_str(" · 已置顶");
+    }
+    if !record.note.is_empty() {
+        meta.push_str(" · 有备注");
+    }
+    if record.moved() {
+        meta.push_str(" · 已手动排序");
+    }
+    meta
+}
+
+#[cfg(target_os = "macos")]
+fn gpui_row(record: &Record, now: i64, online: bool, can_up: bool, can_down: bool) -> crate::gpui_protocol::CardRow {
+    use crate::gpui_protocol::{CardAction, CardRow, RowAction as Action};
+
+    let item = |action, label: &str, enabled| CardAction { action, label: label.into(), enabled };
+    let file = record.file.as_ref();
+    let cached = file.is_some_and(|file| file.cached && file.local_path.is_some());
+    let image = file.is_some_and(|file| is_image(&file.mime));
+    let mut primary = Vec::new();
+
+    if record.is_text() {
+        primary.push(item(Action::Publish, "发送", online));
+    } else if image {
+        primary.push(item(Action::Preview, "预览", true));
+    }
+    if record.copyable() {
+        primary.push(item(Action::Copy, "复制", true));
+    }
+    if file.is_some() {
+        primary.push(if cached {
+            item(Action::Open, "打开", true)
+        } else {
+            item(Action::Download, "下载", true)
+        });
+    }
+    primary.push(item(Action::Pin, if record.pinned { "取消置顶" } else { "置顶" }, true));
+
+    let mut more = Vec::new();
+    if record.is_text() {
+        more.push(item(Action::Edit, "编辑内容", true));
+    }
+    more.push(item(Action::Note, "写备注", true));
+    if record.is_text() {
+        more.extend([
+            item(Action::Transform, "文本处理", true),
+            item(Action::Translate, "中英互译", true),
+        ]);
+    }
+    more.extend([
+        item(Action::Duplicate, "生成副本", true),
+        item(Action::Save, "存到下载目录", true),
+    ]);
+    if file.is_some_and(|file| file.link.is_empty()) {
+        more.push(item(Action::Resend, "补传到房间", online));
+    }
+    more.extend([
+        item(Action::Detail, "查看详情", true),
+        item(Action::QrCode, "二维码", true),
+        item(Action::MoveUp, "向上移", can_up),
+        item(Action::MoveDown, "向下移", can_down),
+        item(Action::MoveTop, "移到最顶部", can_up),
+        item(Action::MoveBottom, "移到最底部", can_down),
+        item(Action::MoveTo, "移动到指定位置…", can_up || can_down),
+        item(Action::ShowInMain, "在完整界面定位", true),
+        item(Action::Delete, "删除", true),
+    ]);
+    let body = file.map_or(record.text.as_str(), |file| file.name.as_str());
+    let mut chars = body.trim().chars();
+    let mut title: String = chars.by_ref().take(600).collect();
+    if chars.next().is_some() {
+        title.push('…');
+    }
+    if title.is_empty() && file.is_none() {
+        title = "（空文本）".to_string();
+    }
+
+    CardRow {
+        id: record.id.clone(),
+        title,
+        metadata: record_metadata(record, now, cached),
+        image_path: file.filter(|file| is_image(&file.mime)).and_then(live_path),
+        primary,
+        more,
+    }
+}
+
 fn clip_row(
     ui: &mut Ui,
     view: RowView<'_>,
@@ -6380,33 +6797,7 @@ fn clip_row(
         painter.galley(text_pos, galley, theme::p().text);
     }
 
-    let mut meta = relative_time(record.ts, now);
-    if !record.sender_name.is_empty() {
-        meta.push_str(" · 来自 ");
-        meta.push_str(&record.sender_name);
-    }
-    if let Some(file) = file {
-        meta.push_str(" · ");
-        meta.push_str(&human_size(file.size));
-        meta.push_str(if cached {
-            " · 已缓存"
-        } else {
-            " · 未下载"
-        });
-        let left = file.expires_at - now;
-        if left > 0 {
-            meta.push_str(&format!(" · {}后过期", human_left(left)));
-        }
-    }
-    if record.pinned {
-        meta.push_str(" · 已置顶");
-    }
-    if !record.note.is_empty() {
-        meta.push_str(" · 有备注");
-    }
-    if record.moved() {
-        meta.push_str(" · 已手动排序");
-    }
+    let meta = record_metadata(record, now, cached);
     let (meta_pos, meta_w) = if preview {
         let x = preview_rect.right() + 14.0;
         (
@@ -8161,6 +8552,92 @@ mod tests {
         assert_eq!(super::visible_count(&history, "nothing", false, false), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn gpui_card_searches_and_edits_the_host_history() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        use clipsync_core::{engine, mqtt::BrokerLinks};
+
+        let _pasteboard = pasteboard_lock();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        let folder = std::env::temp_dir().join(format!("clipsync-gpui-test-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let fixture = folder.join("card.sh");
+        let result = fixture.with_extension("state");
+        std::fs::write(
+            &fixture,
+            r#"#!/bin/sh
+printf '%s\n' '{"Row":{"id":"fixture-base","action":"Pin"}}'
+printf '%s\n' '{"Add":"fixture only clipboard text"}'
+printf '%s\n' '{"Search":{"query":"fixture only","regex":false,"case_sensitive":false,"limit":200}}'
+while IFS= read -r state; do
+    case "$state" in
+        *"fixture only clipboard text"*) printf '%s' "$state" > "${0%.sh}.state"; break ;;
+    esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fixture, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let (_show_tx, show_rx) = std::sync::mpsc::channel();
+        let history_file = folder.join("history.json");
+        let mut app = super::ClipSyncApp::new(
+            engine::spawn(BrokerLinks),
+            super::History::open(history_file.clone()),
+            super::Settings::open(folder.join("settings.json"), "gpui-test"),
+            super::Preferences::open(folder.join("preferences.json")),
+            None,
+            show_rx,
+            None,
+        );
+        app.history.add(super::Record {
+            id: "fixture-base".into(),
+            kind: super::KIND_TEXT.into(),
+            ts: 1,
+            sender_id: "test".into(),
+            sender_name: "test".into(),
+            text: "baseline clipboard text".into(),
+            file: None,
+            pinned: false,
+            order: 0,
+            note: String::new(),
+        });
+        app.gpui_card = Some(crate::gpui_card::GpuiCard::start(fixture).unwrap());
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let state = loop {
+            app.service_gpui_card(&egui::Context::default());
+            if let Ok(bytes) = std::fs::read(&result) {
+                if let Ok(state) = serde_json::from_slice::<crate::gpui_protocol::CardState>(&bytes) {
+                    break state;
+                }
+            }
+            assert!(Instant::now() < deadline, "GPUI fixture received no host state");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(state.total, 1);
+        assert_eq!(state.rows[0].title, "fixture only clipboard text");
+        assert!(app.record("fixture-base").unwrap().pinned);
+        assert_eq!(app.record(&state.rows[0].id).unwrap().text, state.rows[0].title);
+        use crate::gpui_protocol::RowAction;
+        let row = &state.rows[0];
+        assert!(row.primary.iter().any(|item| item.action == RowAction::Copy && item.enabled));
+        assert!(row.primary.iter().any(|item| item.action == RowAction::Publish && !item.enabled));
+        assert!(row.more.iter().any(|item| item.action == RowAction::Edit));
+        assert!(super::History::open(history_file).items.iter().any(|record| record.id == row.id));
+
+        drop(app);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

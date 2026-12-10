@@ -3,12 +3,10 @@ use std::time::Duration;
 use async_channel::unbounded;
 use clipsync_core::engine::{self, Config, Event, Status};
 use clipsync_core::mqtt::BrokerLinks;
-use clipsync_core::protocol::{presence_topic, room_filter, room_hash};
+use clipsync_core::protocol::{presence_topic, random_mid, room_hash};
 use clipsync_core::secrets;
 use mqtt5::{ConnectOptions, MqttClient, QoS, SubscribeOptions, WillMessage};
 use tokio::sync::mpsc::UnboundedReceiver;
-
-const ROOM: &str = "rust-interop-smoke";
 
 fn options(client_id: String) -> ConnectOptions {
     ConnectOptions::new(client_id)
@@ -17,9 +15,9 @@ fn options(client_id: String) -> ConnectOptions {
         .with_automatic_reconnect(false)
 }
 
-fn config(device: &str) -> Config {
+fn config(room: &str, device: &str) -> Config {
     Config {
-        room_id: ROOM.to_string(),
+        room_id: room.to_string(),
         password: "shared-key".to_string(),
         room_key: None,
         device_id: format!("rust-{device}"),
@@ -57,8 +55,9 @@ async fn online(rx: &mut UnboundedReceiver<Event>) -> String {
 async fn two_engines_exchange_an_encrypted_clip() {
     let mut alice = engine::spawn(BrokerLinks);
     let mut bob = engine::spawn(BrokerLinks);
-    alice.join(config("alice"));
-    bob.join(config("bob"));
+    let room = format!("rust-interop-smoke-{}", random_mid());
+    alice.join(config(&room, "alice"));
+    bob.join(config(&room, "bob"));
 
     let alice_safety = online(&mut alice.events).await;
     let bob_safety = online(&mut bob.events).await;
@@ -86,7 +85,8 @@ async fn two_engines_exchange_an_encrypted_clip() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "talks to the public broker"]
 async fn the_broker_does_not_echo_our_own_publishes() {
-    let hash = room_hash(ROOM);
+    let hash = room_hash(&random_mid());
+    let topic = presence_topic(&hash, "probe");
     let client =
         MqttClient::with_options(options(format!("cs-probe-noecho-{}", std::process::id())));
     client
@@ -96,7 +96,7 @@ async fn the_broker_does_not_echo_our_own_publishes() {
     let (tx, rx) = unbounded::<String>();
     client
         .subscribe_with_options(
-            room_filter(&hash),
+            topic.clone(),
             SubscribeOptions {
                 qos: QoS::AtLeastOnce,
                 no_local: true,
@@ -109,11 +109,7 @@ async fn the_broker_does_not_echo_our_own_publishes() {
         .await
         .expect("subscribe");
     client
-        .publish_qos(
-            presence_topic(&hash, "probe"),
-            b"echo-check".to_vec(),
-            QoS::AtLeastOnce,
-        )
+        .publish_qos(topic, b"echo-check".to_vec(), QoS::AtLeastOnce)
         .await
         .expect("publish");
 
@@ -129,7 +125,7 @@ async fn the_broker_does_not_echo_our_own_publishes() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "talks to the public broker"]
 async fn the_broker_hands_over_the_presence_will() {
-    let hash = room_hash(ROOM);
+    let hash = room_hash(&random_mid());
     let gone = presence_topic(&hash, "probe-will");
     let observer =
         MqttClient::with_options(options(format!("cs-probe-observer-{}", std::process::id())));
@@ -140,7 +136,7 @@ async fn the_broker_hands_over_the_presence_will() {
     let (tx, rx) = unbounded::<String>();
     observer
         .subscribe_with_options(
-            room_filter(&hash),
+            gone.clone(),
             SubscribeOptions {
                 qos: QoS::AtLeastOnce,
                 ..Default::default()
